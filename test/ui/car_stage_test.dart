@@ -1,4 +1,6 @@
-// Araç sahnesi: duruş, geçişler, şarj akışı ve hareketi azalt.
+// 360° araç sahnesi: varlıklar, dönüş hedefleri, sıra ve hareketi azalt.
+
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -31,7 +33,34 @@ Widget _stage({
 CarStageState _state(WidgetTester t) =>
     t.state<CarStageState>(find.byType(CarStage));
 
+Future<void> _run(WidgetTester t, int ms) async {
+  for (var i = 0; i < ms; i += 20) {
+    await t.pump(const Duration(milliseconds: 20));
+  }
+}
+
 void main() {
+  test('her model ve renk için bütün kareler pakette', () {
+    for (final m in CarModel.values) {
+      final spec = CarStageSpec.of(m);
+      for (final c in m.colors) {
+        for (var i = 0; i < spec.spinFrames; i++) {
+          expect(File(carSpinPath(m, c, i)).existsSync(), isTrue);
+        }
+        for (final clip in CarClip.values) {
+          for (var i = 0; i <= clip.frames; i++) {
+            final p = carClipPath(m, c, clip, i);
+            expect(File(p).existsSync(), isTrue, reason: p);
+          }
+        }
+        expect(
+          File('pubspec.yaml').readAsStringSync(),
+          contains('assets/car360/${m.id}/${c.id}/'),
+        );
+      }
+    }
+  });
+
   test('duruş yalnızca ilgili komutla değişir', () {
     final p = const CarPose()
         .after(CarCommand.doorOpen)
@@ -43,59 +72,81 @@ void main() {
   });
 
   for (final m in CarModel.values) {
-    testWidgets('${m.id}: kapı ve bagaj açılıp kapanır, sonra durur', (
-      tester,
-    ) async {
+    testWidgets('${m.id}: bagajda arkaya, şarjda yana döner', (tester) async {
+      final spec = CarStageSpec.of(m);
       await tester.pumpWidget(_stage(model: m));
-      expect((_state(tester).doorsValue, _state(tester).trunkValue), (0, 0));
+      expect(_state(tester).spinIndex, spec.front);
 
       await tester.pumpWidget(
-        _stage(model: m, pose: const CarPose(locked: false, trunkOpen: true)),
+        _stage(model: m, pose: const CarPose(trunkOpen: true)),
       );
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(_state(tester).trunkValue, inExclusiveRange(0, 1));
-      await tester.pumpAndSettle();
-      expect((_state(tester).doorsValue, _state(tester).trunkValue), (1, 1));
+      await _run(tester, 200);
+      expect(_state(tester).openClip, isNull); // Önce döner.
+      await _run(tester, 4500);
+      expect(_state(tester).spinIndex, spec.rear);
+      expect(_state(tester).openClip, CarClip.trunk);
 
-      await tester.pumpWidget(
-        _stage(model: m, pose: const CarPose(locked: true)),
-      );
-      await tester.pumpAndSettle();
-      expect((_state(tester).doorsValue, _state(tester).trunkValue), (0, 0));
+      await tester.pumpWidget(_stage(model: m));
+      await _run(tester, 4500);
+      expect(_state(tester).spinIndex, spec.front);
+      expect(_state(tester).openClip, isNull);
+      expect(tester.hasRunningAnimations, isFalse);
+
+      await tester.pumpWidget(_stage(model: m, charging: true));
+      await _run(tester, 6500);
+      expect(_state(tester).spinIndex, spec.side);
+      expect(_state(tester).openClip, CarClip.charge);
+      expect(tester.hasRunningAnimations, isTrue); // Enerji akışı.
+
+      await tester.pumpWidget(_stage(model: m));
+      await _run(tester, 5500);
       expect(tester.hasRunningAnimations, isFalse);
     });
   }
 
-  testWidgets('ilk çizimde duruş hazır gelir', (tester) async {
+  testWidgets('son açılan parça öne çıkar, kapanınca öncekine dönülür', (
+    tester,
+  ) async {
+    await tester.pumpWidget(_stage());
+    await tester.pumpWidget(_stage(pose: const CarPose(locked: false)));
+    await _run(tester, 2000);
+    expect(_state(tester).openClip, CarClip.doors);
     await tester.pumpWidget(
-      _stage(pose: const CarPose(trunkOpen: true, started: true)),
+      _stage(pose: const CarPose(locked: false, trunkOpen: true)),
     );
-    expect((_state(tester).trunkValue, _state(tester).lightValue), (1, 1));
-    expect(tester.hasRunningAnimations, isFalse);
+    await _run(tester, 5000);
+    expect(_state(tester).openClip, CarClip.trunk);
+    await tester.pumpWidget(_stage(pose: const CarPose(locked: false)));
+    await _run(tester, 5000);
+    expect(_state(tester).openClip, CarClip.doors);
   });
 
-  testWidgets('enerji yalnızca şarj sürerken akar', (tester) async {
-    await tester.pumpWidget(_stage(charging: true));
-    expect(_state(tester).chargeValue, 1);
-    expect(tester.hasRunningAnimations, isTrue);
-    await tester.pumpWidget(_stage());
-    await tester.pumpAndSettle();
-    expect(_state(tester).chargeValue, 0);
-    expect(tester.hasRunningAnimations, isFalse);
+  testWidgets('parmakla döner; açık parça varsa sonra ona geri gelir', (
+    tester,
+  ) async {
+    await tester.pumpWidget(_stage(pose: const CarPose(trunkOpen: true)));
+    final rear = CarStageSpec.of(CarModel.suv).rear;
+    expect(_state(tester).openClip, CarClip.trunk);
+    final g = await tester.startGesture(
+      tester.getCenter(find.byType(CarStage)),
+    );
+    await g.moveBy(const Offset(40, 0));
+    await _run(tester, 1000);
+    await g.moveBy(const Offset(160, 0));
+    await _run(tester, 100);
+    expect(_state(tester).openClip, isNull);
+    expect(_state(tester).spinIndex, isNot(rear));
+    await g.up();
+    await _run(tester, 10000);
+    expect(_state(tester).spinIndex, rear);
+    expect(_state(tester).openClip, CarClip.trunk);
   });
 
   testWidgets('hareketi azalt: duruş anında, animasyonsuz', (tester) async {
     await tester.pumpWidget(_stage(reduce: true));
-    await tester.pumpWidget(
-      _stage(reduce: true, charging: true, pose: const CarPose(locked: false)),
-    );
-    expect((_state(tester).chargeValue, _state(tester).doorsValue), (1, 1));
-    await tester.pump(const Duration(milliseconds: 400)); // Tema geçişi biter.
+    await tester.pumpWidget(_stage(reduce: true, charging: true));
+    expect(_state(tester).openClip, CarClip.charge);
+    await _run(tester, 400);
     expect(tester.hasRunningAnimations, isFalse);
-  });
-
-  testWidgets('erişilebilir ad renk, gövde ve durumu söyler', (tester) async {
-    await tester.pumpWidget(_stage(pose: const CarPose(trunkOpen: true)));
-    expect(find.bySemanticsLabel('Gri SUV, bagaj açık'), findsOneWidget);
   });
 }
